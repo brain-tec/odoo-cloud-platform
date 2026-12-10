@@ -4,20 +4,26 @@
 import builtins
 import json
 import logging
+import math
+import time
 from typing import TypeAlias
 
 from odoo.http.session import (
     SESSION_LIFETIME,
+    STORED_SESSION_BYTES,
     Session,
     SessionStore,
     _session_identifier_re,
 )
+from odoo.tools import split_every
 
 from . import json_encoding
 
 # this was equal to the duration of the session garbage collector in
 # odoo.http.session_gc()
 DEFAULT_SESSION_TIMEOUT_ANONYMOUS = 60 * 60 * 3  # 3 hours in seconds
+# number of keys walked by redis per SCAN round trip, and of keys per DEL
+SCAN_COUNT = 5000
 
 _logger = logging.getLogger(__name__)
 
@@ -60,26 +66,25 @@ class RedisSessionStore(SessionStore):
     def build_key(self, sid):
         return f"{self.prefix}{sid}"
 
+    def get_session_expiration(self, session):
+        """Return the number of seconds the session must be kept in redis."""
+        if "deletion_time" in session:
+            # The session was replaced by a soft rotation (see
+            # odoo.http.session.SessionStore.rotate): deletion_time is the
+            # timestamp after which it is no longer valid, so keep it only for
+            # the time left. Redis needs a TTL of at least 1 second.
+            return max(math.ceil(session["deletion_time"] - time.time()), 1)
+        # Allow to set a custom expiration for a session, in seconds, such as
+        # a very short one for monitoring requests. Any other value falls back
+        # to the expiration of the store.
+        expiration = session.get("expiration")
+        if expiration and isinstance(expiration, int):
+            return expiration
+        return self.expiration if session.uid else self.anon_expiration
+
     def save(self, session):
         key = self.build_key(session.sid)
-
-        # If the session has a deletion_time, it is slated for rotation, and
-        # should be removed once the rotation window is over. See
-        # odoo.http.session.SESSION_DELETION_TIMER.
-        # Otherwise, allow to set a custom expiration for a session
-        # such as a very short one for monitoring requests
-        if session.uid:
-            expiration = (
-                session.get("deletion_time")
-                or session.get("expiration")
-                or self.expiration
-            )
-        else:
-            expiration = (
-                session.get("deletion_time")
-                or session.get("expiration")
-                or self.anon_expiration
-            )
+        expiration = self.get_session_expiration(session)
         if _logger.isEnabledFor(logging.DEBUG):
             if session.uid:
                 user_msg = f"user '{session.login}' (id: {session.uid})"
@@ -94,9 +99,6 @@ class RedisSessionStore(SessionStore):
             "utf-8"
         )
         if self.redis.set(key, data):
-            if not (expiration and isinstance(expiration, int)):
-                expiration = DEFAULT_SESSION_TIMEOUT_ANONYMOUS
-                expiration = DEFAULT_SESSION_TIMEOUT_ANONYMOUS
             return self.redis.expire(key, expiration)
 
     def delete(self, session):
@@ -172,14 +174,12 @@ class RedisSessionStore(SessionStore):
         figure out what needs to be revoked
         (see odoo.addons.base.models.res_device.ResDeviceLog.__update_revoked).
         """
-        identifiers = set(identifiers)
-        not_found = set()
-        for partial_sid in identifiers:
-            key = f"{self.prefix}{partial_sid}*"
-            match = self.redis.keys(pattern=key)
-            if not match:
-                not_found.add(partial_sid)
-        return not_found
+        # Walk the keys once, whatever the number of identifiers: KEYS (or a
+        # SCAN) per identifier walks the whole keyspace each time, which
+        # blocks a redis shared by many databases.
+        return set(identifiers) - {
+            self._session_identifier(key) for key in self._scan_session_keys()
+        }
 
     def delete_from_identifiers(self, identifiers: builtins.list[PartialSid]):
         """
@@ -189,15 +189,30 @@ class RedisSessionStore(SessionStore):
         defined on the file session store, and is used by devices when revoking
         device sessions (see odoo.addons.base.models.res_device.ResDevice._revoke).
         """
-        patterns_to_unlink = []
+        valid_identifiers = set()
         for identifier in identifiers:
             # Avoid removing a session if it does not match an identifier. See this same
             # comment in odoo.http.session.SessionStore.delete_from_identifiers.
             if not _session_identifier_re.match(identifier):
                 continue
-            patterns_to_unlink.append(f"{self.prefix}{identifier}*")
-        keys_to_unlink = []
-        for pattern in patterns_to_unlink:
-            keys_to_unlink.extend(self.redis.scan_iter(match=pattern))
-        if keys_to_unlink:
-            self.redis.delete(*keys_to_unlink)
+            valid_identifiers.add(identifier)
+        if not valid_identifiers:
+            return
+        # Walk the keys once, and compare their identifier part: identifiers
+        # are never used to build a search pattern.
+        keys_to_unlink = [
+            key
+            for key in self._scan_session_keys()
+            if self._session_identifier(key) in valid_identifiers
+        ]
+        for keys in split_every(SCAN_COUNT, keys_to_unlink):
+            self.redis.delete(*keys)
+
+    def _scan_session_keys(self):
+        """Iterate over the keys of the sessions of this store."""
+        return self.redis.scan_iter(match=f"{self.prefix}*", count=SCAN_COUNT)
+
+    def _session_identifier(self, key):
+        """Return the identifier stored by res.device.log of a session key."""
+        sid = key.decode()[len(self.prefix) :]
+        return sid[:STORED_SESSION_BYTES]
